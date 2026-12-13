@@ -4,9 +4,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 import argparse
+import gzip
 import json
 import sqlite3
-from .fleet import network, run_experiment, validate
+from .fleet import DATA, run_experiment, validate
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = """CREATE TABLE IF NOT EXISTS layers (
@@ -64,12 +65,14 @@ def dispatch(db_path, path):
 
 def handler_for(db_path):
     class Handler(BaseHTTPRequestHandler):
-        def respond(self, status, payload, content_type):
+        def respond(self, status, payload, content_type, encoding=None):
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(payload)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
+            if encoding:
+                self.send_header('Content-Encoding', encoding)
             self.end_headers()
             self.wfile.write(payload)
 
@@ -87,10 +90,17 @@ def handler_for(db_path):
                     self.respond(200, (ROOT / 'frontend' / name).read_bytes(), content_type + '; charset=utf-8')
                     return
                 if path == '/api/v1/network':
-                    data, _ = network()
-                    self.json_response(200, data)
+                    accepts_gzip = any(
+                        token.strip() == "gzip" for token in self.headers.get('Accept-Encoding', '').split(',')
+                    )
+                    raw = DATA.read_bytes()
+                    payload = raw if accepts_gzip else gzip.decompress(raw)
+                    self.respond(200, payload, 'application/json; charset=utf-8',
+                                 'gzip' if accepts_gzip else None)
                     return
                 status, body = dispatch(db_path, path)
+            except ConnectionError:
+                return
             except (sqlite3.Error, OSError):
                 status, body = 503, {'error': 'data_unavailable'}
             self.json_response(status, body)
@@ -113,6 +123,8 @@ def handler_for(db_path):
                 return
             try:
                 self.json_response(200, run_experiment(*params))
+            except ConnectionError:
+                return
             except OSError:
                 self.json_response(503, {'error': 'data_unavailable'})
     return Handler

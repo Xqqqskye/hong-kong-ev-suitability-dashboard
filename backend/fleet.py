@@ -1,4 +1,5 @@
 """Road routing and repeatable charging reservation experiments."""
+import gzip
 import heapq
 import json
 import math
@@ -13,15 +14,20 @@ KWH_PER_KM = 0.2
 POWER_KW = 50
 RESERVE_SOC = 10
 TARGET_SOC = 65
-ANCHORS = ((835000, 819000), (835800, 818450), (836850, 819500),
+ANCHORS = ((835000, 819000), (834000, 816700), (835500, 825800),
+           (823000, 835000), (812000, 815700), (835800, 818450),
+           (839400, 815700), (830500, 824300), (837400, 833500),
+           (842000, 818900), (817800, 830400), (816000, 818000),
+           (836850, 819500), (836000, 811800), (848000, 825700),
            (834800, 820100), (837000, 820400), (836000, 820900))
-SCENARIOS = ("normal", "peak", "low_battery")
-DATA = Path(__file__).resolve().parent.parent / "data" / "kowloon.json"
+SCENARIOS = ("normal", "peak", "low_battery", "outage")
+DATA = Path(__file__).resolve().parent.parent / "data" / "hong_kong.json.gz"
 
 
 @lru_cache(maxsize=1)
 def network():
-    data = json.loads(DATA.read_text(encoding="utf-8"))
+    with gzip.open(DATA, "rt", encoding="utf-8") as stream:
+        data = json.load(stream)
     graph = defaultdict(list)
     for i, (a, b, length, direction, _) in enumerate(data["roads"]):
         if direction in (1, 3):
@@ -31,7 +37,7 @@ def network():
     return data, graph
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=len(ANCHORS))
 def routes(origin):
     _, graph = network()
     distances, parents = {origin: 0.0}, {}
@@ -62,24 +68,7 @@ def path_to(origin, target, parents, roads):
 def origins():
     data, graph = network()
     nodes = data["nodes"]
-    # Use the full directed graph to find nodes that can reach at least two stations.
-    reverse = defaultdict(list)
-    for source, edges in graph.items():
-        for target, *_ in edges:
-            reverse[target].append(source)
-    counts = defaultdict(int)
-    for station in data["stations"]:
-        seen, queue = {station["node"]}, [station["node"]]
-        for node in queue:
-            counts[node] += 1
-            for previous in reverse[node]:
-                if previous not in seen:
-                    seen.add(previous)
-                    queue.append(previous)
-    eligible = [node for node, count in counts.items() if count >= 2]
-    if not eligible:
-        raise ValueError("Demo requires at least one origin with two reachable stations")
-    return tuple(min(eligible, key=lambda node: (math.dist(anchor, nodes[node]), node))
+    return tuple(min(graph, key=lambda node: (math.dist(anchor, nodes[node]), node))
                  for anchor in ANCHORS)
 
 
@@ -96,6 +85,40 @@ def availability(stations, scenario, seed):
     return slots
 
 
+def candidates_for(vehicle, stations):
+    origin, soc = vehicle["origin"], vehicle["soc"]
+    distances, _ = routes(origin)
+    options = []
+    for station in stations:
+        target = station["node"]
+        if target not in distances:
+            continue
+        km = distances[target] / 1000
+        remaining = soc - km * KWH_PER_KM / BATTERY_KWH * 100
+        if remaining < RESERVE_SOC:
+            continue
+        drive = km / SPEED_KMH * 60
+        charge = (TARGET_SOC - remaining) / 100 * BATTERY_KWH / POWER_KW * 60
+        options.append((station, drive, charge, km, remaining))
+    return options
+
+
+def assignment(vehicle, option=None, start=None, plug=None):
+    data, _ = network()
+    origin = vehicle["origin"]
+    row = dict(vehicle, xy=data["nodes"][origin], status="unreachable")
+    if option is not None:
+        station, drive, charge, km, remaining = option
+        wait = max(0, start - vehicle["requested_at"] - drive)
+        row.update(status="assigned", station_id=station["id"], station=station["name"],
+                   plug=plug + 1, start_min=round(start, 2), end_min=round(start + charge, 2),
+                   drive_min=round(drive, 2), wait_min=round(wait, 2), charge_min=round(charge, 2),
+                   downtime_min=round(start + charge - vehicle["requested_at"], 2),
+                   km=round(km, 3), arrival_soc=round(remaining, 2),
+                   route=path_to(origin, station["node"], routes(origin)[1], data["roads"]))
+    return row
+
+
 def next_slot(calendars, arrival, duration):
     options = []
     for index, intervals in enumerate(calendars):
@@ -108,55 +131,42 @@ def next_slot(calendars, arrival, duration):
     return min(options)
 
 
-def simulate(fleet, stations, scenario, seed, policy):
-    data, _ = network()
-    slots = availability(stations, scenario, seed)
+def simulate(fleet, slots, options_by_vehicle, policy):
     assignments = []
-    for vehicle in fleet:
-        origin, soc = vehicle["origin"], vehicle["soc"]
-        distances, parents = routes(origin)
+    for vehicle, candidates in zip(fleet, options_by_vehicle):
         options = []
-        for station in stations:
-            target = station["node"]
-            if target not in distances:
-                continue
-            km = distances[target] / 1000
-            soc_at_arrival = soc - km * KWH_PER_KM / BATTERY_KWH * 100
-            if soc_at_arrival < RESERVE_SOC:
-                continue
-            drive = km / SPEED_KMH * 60
-            duration = (TARGET_SOC - soc_at_arrival) / 100 * BATTERY_KWH / POWER_KW * 60
+        for option in candidates:
+            station, drive, duration, _, _ = option
             arrival = vehicle["requested_at"] + drive
             start, index = next_slot(slots[station["id"]], arrival, duration)
             wait = start - arrival
-            options.append((drive, drive + wait + duration, station["id"], station,
-                            start, index, duration, wait, km, soc_at_arrival))
-        result = dict(vehicle, xy=data["nodes"][origin], status="unreachable")
+            options.append((drive, drive + wait + duration, station["id"], option, start, index))
+        result = assignment(vehicle)
         if options:
             metric = 0 if policy == "nearest" else 1
             chosen = min(options, key=lambda o: (o[metric], o[2]))
-            drive, total, station_id, station, start, index, duration, wait, km, remaining = chosen
+            _, _, station_id, option, start, index = chosen
             calendar = slots[station_id][index]
-            calendar.append((start, start + duration))
+            calendar.append((start, start + option[2]))
             calendar.sort()
-            result.update(status="assigned", station_id=station_id, station=station["name"],
-                          plug=index + 1, start_min=round(start, 2), end_min=round(start + duration, 2),
-                          drive_min=round(drive, 2), wait_min=round(wait, 2), charge_min=round(duration, 2),
-                          downtime_min=round(total, 2), km=round(km, 3), arrival_soc=round(remaining, 2),
-                          alternatives=[dict(station_id=o[2], drive_min=round(o[0], 2),
-                                             downtime_min=round(o[1], 2)) for o in sorted(options, key=lambda o: (o[metric], o[2]))],
-                          route=path_to(origin, station["node"], parents, data["roads"]))
+            result = assignment(vehicle, option, start, index)
         assignments.append(result)
+    return summarize(assignments)
+
+
+def summarize(assignments):
     assigned = [row for row in assignments if row["status"] == "assigned"]
     waits = sorted(row["wait_min"] for row in assigned)
     downtime = sum(row["downtime_min"] for row in assigned)
     return dict(assignments=assignments, metrics=dict(
-        assigned=len(assigned), unreachable=len(fleet) - len(assigned),
+        assigned=len(assigned), unreachable=len(assignments) - len(assigned),
         mean_downtime_min=round(downtime / len(assigned), 2) if assigned else None,
         p95_wait_min=waits[math.ceil(0.95 * len(waits)) - 1] if waits else None))
 
 
 def run_experiment(scenario, vehicles, seed, include_candidate):
+    from .optimizer import batch_schedule
+
     data, _ = network()
     rng = random.Random(seed)
     starts = origins()
@@ -166,13 +176,26 @@ def run_experiment(scenario, vehicles, seed, include_candidate):
         requested_at = index * (2 if scenario == "normal" else 0.2)
         fleet.append(dict(id=f"AV-{index + 1:02}", origin=starts[index % len(starts)],
                           soc=round(soc, 2), requested_at=round(requested_at, 2)))
-    stations = data["stations"]
-    results = {mode: simulate(fleet, stations, scenario, seed, mode) for mode in ("nearest", "optimized")}
+    closed = []
+    if scenario == "outage":
+        busiest = sorted(data["stations"], key=lambda station: (-station["capacity"], station["id"]))
+        closed = [station["id"] for station in busiest[:5]]
+    stations = [station for station in data["stations"] if station["id"] not in closed]
+    options = [candidates_for(vehicle, stations) for vehicle in fleet]
+
+    def compare(policy):
+        return simulate(fleet, availability(stations, scenario, seed), options, policy)
+
+    results = {mode: compare(mode) for mode in ("nearest", "optimized")}
+    results["batch"] = batch_schedule(fleet, availability(stations, scenario, seed), options, results["optimized"])
     if include_candidate:
-        candidates = [*stations, data["candidate"]]
-        results["expanded"] = simulate(fleet, candidates, scenario, seed, "optimized")
+        expanded = [*stations, data["candidate"]]
+        options = [candidates_for(vehicle, expanded) for vehicle in fleet]
+        slots = availability(expanded, scenario, seed)
+        greedy = simulate(fleet, availability(expanded, scenario, seed), options, "optimized")
+        results["expanded"] = batch_schedule(fleet, slots, options, greedy)
     return dict(scenario=scenario, vehicles=vehicles, seed=seed, include_candidate=include_candidate,
-                results=results)
+                closed_stations=closed, results=results)
 
 
 def validate(body):

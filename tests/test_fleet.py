@@ -1,3 +1,4 @@
+import gzip
 import json
 import tempfile
 import unittest
@@ -10,6 +11,8 @@ from urllib.request import Request, urlopen
 
 from backend.app import handler_for, initialize
 from backend.fleet import run_experiment
+from backend.optimizer import batch_schedule
+from unittest.mock import patch
 
 
 class FleetTest(unittest.TestCase):
@@ -33,9 +36,39 @@ class FleetTest(unittest.TestCase):
         peak = run_experiment("peak", 12, 17, True)["results"]
         self.assertLess(peak["optimized"]["metrics"]["mean_downtime_min"],
                         peak["nearest"]["metrics"]["mean_downtime_min"])
-        self.assertIn("PLAN-1", [r.get("station_id") for r in peak["expanded"]["assignments"]])
+        self.assertLessEqual(peak["batch"]["metrics"]["mean_downtime_min"],
+                             peak["optimized"]["metrics"]["mean_downtime_min"])
+        self.assertIn("solver_status", peak["expanded"])
         low = run_experiment("low_battery", 12, 17, False)["results"]
         self.assertGreater(low["optimized"]["metrics"]["unreachable"], 0)
+
+    def test_batch_reserves_scarce_station_for_vehicle_without_alternative(self):
+        a, b = {"id": "A"}, {"id": "B"}
+        fleet = [{"id": "flex", "requested_at": 0}, {"id": "limited", "requested_at": 0}]
+        options = [[(a, 0, 20, 0, 20), (b, 2, 20, 1, 20)], [(a, 0, 20, 0, 20)]]
+        baseline = {"assignments": [{"station_id": "A", "start_min": 0, "end_min": 20},
+                                    {"station_id": "A", "start_min": 20, "end_min": 40}],
+                    "metrics": {"mean_downtime_min": 30}}
+
+        def row(vehicle, option=None, start=None, plug=None):
+            if option is None:
+                return {"status": "unreachable"}
+            station, drive, duration, *_ = option
+            return {"status": "assigned", "station_id": station["id"],
+                    "downtime_min": start + duration, "wait_min": start - drive}
+
+        with patch("backend.optimizer.assignment", side_effect=row):
+            result = batch_schedule(fleet, {"A": [[]], "B": [[]]}, options, baseline)
+        self.assertEqual(result["solver_status"], "optimal")
+        self.assertEqual([r["station_id"] for r in result["assignments"]], ["B", "A"])
+        self.assertEqual(result["metrics"]["mean_downtime_min"], 21)
+
+    def test_station_outage_applies_to_every_policy(self):
+        result = run_experiment("outage", 12, 17, False)
+        self.assertEqual(len(result["closed_stations"]), 5)
+        for policy in result["results"].values():
+            self.assertTrue(all(r.get("station_id") not in result["closed_stations"]
+                                for r in policy["assignments"]))
 
     def test_http_serves_dashboard_network_and_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -48,8 +81,12 @@ class FleetTest(unittest.TestCase):
                 try:
                     with urlopen(base + "/", timeout=5) as response:
                         self.assertIn(b"/app.js", response.read())
-                    with urlopen(base + "/api/v1/network", timeout=5) as response:
-                        self.assertGreater(len(json.load(response)["stations"]), 1)
+                    request = Request(base + "/api/v1/network", headers={"Accept-Encoding": "gzip"})
+                    with urlopen(request, timeout=15) as response:
+                        self.assertEqual(response.headers["Content-Encoding"], "gzip")
+                        network = json.loads(gzip.decompress(response.read()))
+                        self.assertGreater(len(network["stations"]), 400)
+                        self.assertGreater(network["bounds"][2] - network["bounds"][0], 50000)
                     endpoint = base + "/api/v1/dispatch"
                     with urlopen(Request(endpoint, data=b'{"vehicles":2}'), timeout=5) as response:
                         self.assertEqual(json.load(response)["vehicles"], 2)

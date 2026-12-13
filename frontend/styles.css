@@ -36,6 +36,10 @@ canvas{width:100%;height:420px;display:block;background:#0b181c;border-block:1px
 .legend{display:flex;flex-wrap:wrap;gap:18px;padding:9px 17px;color:var(--muted);font-size:12px}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:50%;vertical-align:baseline;margin-right:4px}
 .station{background:var(--mint)}.planned{background:var(--gold)}.legend .route{width:15px;height:3px;border-radius:2px;vertical-align:middle;background:#94affe}
+.legend .closed{background:#fb8288}
+.legend button{margin-left:auto;background:transparent;border:1px solid var(--line);border-radius:5px;color:var(--mint);font:inherit;cursor:pointer}
+.legend button:disabled{opacity:.5;cursor:default}
+.solver-state{display:block;color:var(--mint)!important;margin-top:4px}
 .results{margin-top:16px}
 .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:9px;margin:0 16px 13px}
 .metric{padding:11px 12px;background:#0b181c;border:1px solid var(--line);border-radius:8px}
@@ -43,6 +47,9 @@ canvas{width:100%;height:420px;display:block;background:#0b181c;border-block:1px
 .metric strong{display:block;font-family:var(--mono);font-size:24px;color:var(--mint)}
 .metric small,.detail{color:var(--muted)}
 .table-head{border-top:1px solid var(--line)}
+.timeline{padding:0 16px 12px;display:grid;grid-template-columns:minmax(135px,200px) minmax(100px,1fr) auto;align-items:center;gap:14px}
+.timeline span{color:var(--muted);font-size:12px}
+@media(max-width:650px){.timeline{grid-template-columns:1fr}.timeline span{min-height:18px}}
 .detail{padding:0 16px 10px;min-height:25px;font-size:13px}
 .table-wrap{overflow:auto}
 table{width:100%;min-width:650px;border-collapse:collapse;text-align:left}
