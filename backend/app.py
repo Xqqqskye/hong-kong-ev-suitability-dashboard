@@ -1,4 +1,4 @@
-"""Read-only JSON API backed by the project's measured raster statistics."""
+"""Serve raster statistics and the fleet simulation API and dashboard."""
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 import argparse
 import json
 import sqlite3
+from .fleet import network, run_experiment, validate
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = """CREATE TABLE IF NOT EXISTS layers (
@@ -63,18 +64,57 @@ def dispatch(db_path, path):
 
 def handler_for(db_path):
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            try:
-                status, body = dispatch(db_path, urlparse(self.path).path)
-                payload = json.dumps(body, ensure_ascii=False, allow_nan=False).encode('utf-8')
-            except (sqlite3.Error, OSError):
-                status, payload = 503, b'{"error":"data_unavailable"}'
+        def respond(self, status, payload, content_type):
             self.send_response(status)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(payload)))
             self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
             self.end_headers()
             self.wfile.write(payload)
+
+        def json_response(self, status, body):
+            payload = json.dumps(body, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            self.respond(status, payload, 'application/json; charset=utf-8')
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            assets = {'/': ('index.html', 'text/html'), '/styles.css': ('styles.css', 'text/css'),
+                      '/app.js': ('app.js', 'text/javascript')}
+            try:
+                if path in assets:
+                    name, content_type = assets[path]
+                    self.respond(200, (ROOT / 'frontend' / name).read_bytes(), content_type + '; charset=utf-8')
+                    return
+                if path == '/api/v1/network':
+                    data, _ = network()
+                    self.json_response(200, data)
+                    return
+                status, body = dispatch(db_path, path)
+            except (sqlite3.Error, OSError):
+                status, body = 503, {'error': 'data_unavailable'}
+            self.json_response(status, body)
+
+        def do_POST(self):
+            if urlparse(self.path).path != '/api/v1/dispatch':
+                self.json_response(404, {'error': 'not_found'})
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 4096:
+                    raise ValueError('Expected a JSON body of 1 to 4096 bytes')
+                params = validate(json.loads(self.rfile.read(length)))
+            except ValueError as exc:
+                self.close_connection = True
+                self.json_response(400, {'error': 'invalid_request', 'detail': str(exc)})
+                return
+            except OSError:
+                self.json_response(503, {'error': 'data_unavailable'})
+                return
+            try:
+                self.json_response(200, run_experiment(*params))
+            except OSError:
+                self.json_response(503, {'error': 'data_unavailable'})
     return Handler
 
 def main():

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0a1417">
+  <title>九龍 Robotaxi 充電調度</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header class="header">
+  <div class="brand"><span class="mark" aria-hidden="true">↯</span> 九龍車隊調度</div>
+  <div class="header-right"><span class="region">香港・九龍</span><a href="/api/v1/comparison">選址資料 API ↗</a></div>
+</header>
+<main>
+  <section class="intro">
+    <h1>Robotaxi 充電調度</h1>
+    <p>以香港道路和充電站為基礎，模擬低電量車輛的補電安排。</p>
+  </section>
+  <section class="workspace" aria-label="模擬工作台">
+    <aside class="panel settings">
+      <form id="settings">
+        <h2>模擬設定</h2>
+        <label for="scenario">營運情境</label>
+        <select id="scenario"><option value="peak">尖峰集中補電</option><option value="normal">一般營運</option><option value="low_battery">極低電量</option></select>
+        <label for="vehicles">車輛數 <output id="vehicle-count" for="vehicles">12 輛</output></label>
+        <input id="vehicles" type="range" min="2" max="48" value="12">
+        <label for="seed">隨機種子</label>
+        <input id="seed" type="number" min="0" max="999999" value="17" required>
+        <label id="candidate-control" class="check" hidden><input id="candidate" type="checkbox"> 加入規劃候選站</label>
+        <button class="run" type="submit">執行模擬 <span aria-hidden="true">↗</span></button>
+      </form>
+      <p class="note">電量、車速、充電功率和站點占用為模擬設定。</p>
+    </aside>
+    <section class="panel map-panel" aria-labelledby="map-title">
+      <div class="panel-head"><h2 id="map-title">道路與充電站</h2><span id="coverage">載入中</span></div>
+      <canvas id="map" role="img" aria-label="九龍道路、充電站與選中車輛的模擬路線"></canvas>
+      <div class="legend"><span><i class="station"></i> 現有站</span><span><i class="planned"></i> 候選站</span><span><i class="route"></i> 選中路線</span></div>
+    </section>
+  </section>
+  <section class="panel results" aria-labelledby="results-title">
+    <div class="panel-head"><h2 id="results-title">策略比較</h2><span id="status" role="status">載入中</span></div>
+    <div id="metrics" class="metrics"></div>
+    <div class="panel-head table-head">
+      <h2>車輛分派</h2>
+      <label for="policy">查看策略 <select id="policy" disabled><option value="optimized">預估停運最短</option><option value="nearest">路網最近</option></select></label>
+    </div>
+    <div id="detail" class="detail" aria-live="polite"></div>
+    <div class="table-wrap">
+      <table><thead><tr><th>車輛</th><th>到站電量</th><th>指派站點</th><th>行車</th><th>等候</th><th>充電</th><th>總停運</th></tr></thead><tbody id="rows"></tbody></table>
+    </div>
+  </section>
+  <footer>道路和站點資料來源分別為香港運輸署及環境保護署，知識產權屬香港特別行政區政府及相關提供方。<a href="https://data.gov.hk/en/terms-and-conditions">DATA.GOV.HK 使用條款</a></footer>
+</main>
+</body>
+</html>
